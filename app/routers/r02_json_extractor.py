@@ -3,7 +3,9 @@ import json
 import base64
 from typing import List, Optional
 import httpx
-from fastapi import APIRouter, File, UploadFile, Form, Header, HTTPException
+from fastapi import APIRouter, File, UploadFile, Form, Header, HTTPException, Depends, Request
+
+from app.core.deps import get_http_client, limiter
 
 router = APIRouter(
     prefix="/json-extractor",
@@ -11,27 +13,29 @@ router = APIRouter(
 )
 
 @router.post("/extract")
+@limiter.limit("10/minute")  # 1分間に最大10回のリクエスト制限（レートリミット）
 async def extract_structured_json(
+    request: Request, # slowapiがクライアントIP特定や状態管理をするためにRequestオブジェクトが必須
     file: UploadFile = File(..., description="解析したいPDF、画像、またはテキストファイル"),
     schema_keys: str = Form(..., description="抽出したい項目のキー（カンマ区切り、例: company_name, date, total_amount）"),
-    openai_api_key: Optional[str] = Header(None, alias="X-OpenAI-API-Key", description="OpenAI APIキー（未指定の場合はデモ用のダミーデータを返却します）")
+    openai_api_key: Optional[str] = Header(None, alias="X-OpenAI-API-Key", description="OpenAI APIキー"),
+    client: httpx.AsyncClient = Depends(get_http_client)
 ):
     """
-    非構造化ファイル（請求書、領収書、ドキュメントなど）から、指定されたスキーマ（キー）に沿ったJSONデータをAI（LLM）を用いて抽出します。
+    非構造化ファイルから、指定されたスキーマに沿ったJSONデータをAI（LLM）を用いて抽出します。
+    （レートリミットおよび接続プーリングを適用済み）
     """
     keys = [k.strip() for k in schema_keys.split(",") if k.strip()]
     if not keys:
         raise HTTPException(status_code=400, detail="schema_keysが指定されていないか、空です。")
 
-    # ファイルデータの読み込み
     content = await file.read()
     file_type = file.content_type or ""
 
-    # OpenAIのAPIキーを確認（環境変数もチェック）
     api_key = openai_api_key or os.environ.get("OPENAI_API_KEY")
 
     if not api_key:
-        # --- デモ用モックデータの生成 ---
+        # デモ用モックデータの生成
         mock_data = {}
         for key in keys:
             key_lower = key.lower()
@@ -51,15 +55,12 @@ async def extract_structured_json(
         return {
             "status": "success",
             "mode": "demo_mock",
-            "message": "APIキーが指定されていないため、ダミーデータを返却しています。実際に利用する場合は 'X-OpenAI-API-Key' ヘッダーにOpenAIキーを設定してください。",
+            "message": "APIキーが指定されていないため、ダミーデータを返却しています。",
             "data": mock_data
         }
 
-    # --- OpenAI APIの呼び出し ---
-    # 画像かテキストかで処理を分ける
     is_image = file_type.startswith("image/")
     
-    # 構造化出力のためのJSONスキーマ定義
     properties = {key: {"type": "string", "description": f"Extract the value for {key}"} for key in keys}
     json_schema = {
         "name": "extracted_data",
@@ -72,7 +73,6 @@ async def extract_structured_json(
         }
     }
 
-    messages = []
     system_prompt = (
         "You are an expert document analyzer. Extract the requested fields from the provided document. "
         "Return the output exactly matching the JSON schema. If a value is not found, output an empty string or null."
@@ -94,12 +94,10 @@ async def extract_structured_json(
             }
         ]
     else:
-        # テキストファイルやPDF（テキストとして読み込めるものと仮定）
         try:
             text_content = content.decode("utf-8")
         except UnicodeDecodeError:
-            # デコードできない場合はバイナリを無視してPDFと仮定（OCRの代わりにダミーテキストにするか、エラーにする）
-            text_content = f"[Binary/PDF content - length {len(content)} bytes. In production, PDF text extraction (like PyPDF2) or Vision API is recommended.]"
+            text_content = f"[Binary/PDF content - length {len(content)} bytes.]"
 
         messages = [
             {"role": "system", "content": system_prompt},
@@ -110,33 +108,33 @@ async def extract_structured_json(
         ]
 
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json"
+        # 共有クライアントを使用してOpenAIにPOST
+        response = await client.post(
+            "https://api.openai.com/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "model": "gpt-4o-mini",
+                "messages": messages,
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": json_schema
                 },
-                json={
-                    "model": "gpt-4o-mini",
-                    "messages": messages,
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": json_schema
-                    },
-                    "temperature": 0.0
-                }
-            )
-            response.raise_for_status()
-            res_json = response.json()
-            extracted_str = res_json["choices"][0]["message"]["content"]
-            extracted_data = json.loads(extracted_str)
-
-            return {
-                "status": "success",
-                "mode": "live_openai",
-                "data": extracted_data
+                "temperature": 0.0
             }
+        )
+        response.raise_for_status()
+        res_json = response.json()
+        extracted_str = res_json["choices"][0]["message"]["content"]
+        extracted_data = json.loads(extracted_str)
+
+        return {
+            "status": "success",
+            "mode": "live_openai",
+            "data": extracted_data
+        }
             
     except httpx.HTTPStatusError as e:
         raise HTTPException(status_code=e.response.status_code, detail=f"OpenAI APIエラー: {e.response.text}")

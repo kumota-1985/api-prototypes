@@ -1,7 +1,10 @@
 import httpx
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Depends
 from pydantic import BaseModel
 from typing import List, Dict
+
+from app.core.deps import get_http_client
+from app.core.security import validate_safe_url
 
 router = APIRouter(
     prefix="/tech-detector",
@@ -15,19 +18,23 @@ class TechDetectResponse(BaseModel):
 
 @router.get("/detect", response_model=TechDetectResponse)
 async def detect_technologies(
-    url: str = Query(..., description="解析したいWebサイトのURL（例: https://wordpress.org）")
+    url: str = Query(..., description="解析したいWebサイトのURL（例: https://wordpress.org）"),
+    client: httpx.AsyncClient = Depends(get_http_client)
 ):
     """
-    指定されたURLのWebサイトを取得し、HTMLソース、メタタグ、およびHTTPレスポンスヘッダーを解析して、
-    使用されているWeb技術（WordPress, React, GA, Shopify, Tailwind等）を検出します。
+    指定されたURLのWebサイトのHTMLソースおよびレスポンスヘッダーを解析し、
+    使用されているWeb技術（WordPress, React, GA等）を検出します。（SSRF対策および接続プーリングを適用済み）
     """
+    # 1. SSRF対策としてのURL検証
+    safe_url = validate_safe_url(url)
+
+    # 2. 共有HTTPXクライアントによるリクエスト
     try:
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-            response = await client.get(url, headers=headers)
-            response.raise_for_status()
+        response = await client.get(safe_url, headers=headers)
+        response.raise_for_status()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Webサイトの取得に失敗しました: {str(e)}")
 
@@ -36,49 +43,37 @@ async def detect_technologies(
     
     detected = []
 
-    # 1. CMS・プラットフォームの検出
+    # CMS・プラットフォームの検出
     if "wp-content" in html or "wp-includes" in html or "generator\" content=\"wordpress" in html:
         detected.append("WordPress")
     if "cdn.shopify.com" in html or "shopify-payment-button" in html:
         detected.append("Shopify")
-    if "wixsite.com" in html or "wix-code" in html or "wix-image" in html:
+    if "wixsite.com" in html or "wix-code" in html:
         detected.append("Wix")
-    if "squarespace" in html or "static1.squarespace.com" in html:
-        detected.append("Squarespace")
 
-    # 2. フロントエンドフレームワーク/ライブラリ
+    # フロントエンドフレームワーク/ライブラリ
     if "_next/static" in html or "__next" in html:
         detected.append("Next.js")
     elif "react" in html or "data-reactroot" in html:
         detected.append("React")
-    if "vue" in html or "v-cloak" in html or "data-v-" in html:
+    if "vue" in html or "v-cloak" in html:
         detected.append("Vue.js")
     if "jquery" in html or "jquery.min.js" in html:
         detected.append("jQuery")
-    if "nuxt" in html or "__nuxt" in html:
-        detected.append("Nuxt.js")
 
-    # 3. CSSフレームワーク
-    if "tailwindcss" in html or "tailwind.config" in html or "md:grid-cols-" in html:
+    # CSSフレームワーク
+    if "tailwindcss" in html or "tailwind.config" in html:
         detected.append("Tailwind CSS")
-    if "bootstrap" in html or "bootstrap.min.css" in html:
-        detected.append("Bootstrap")
 
-    # 4. 解析・マーケティングツール
+    # 解析・マーケティングツール
     if "google-analytics.com" in html or "googletagmanager.com" in html or "gtag(" in html:
         detected.append("Google Analytics")
-    if "connect.facebook.net" in html or "fbevents.js" in html:
-        detected.append("Facebook Pixel")
-    if "hotjar" in html or "static.hotjar.com" in html:
-        detected.append("Hotjar")
 
-    # 5. 決済・セキュリティ
+    # 決済・セキュリティ
     if "js.stripe.com" in html or "stripe-button" in html:
         detected.append("Stripe")
-    if "recaptcha" in html or "google.com/recaptcha" in html:
-        detected.append("Google reCAPTCHA")
 
-    # 6. HTTPヘッダーからの検出
+    # HTTPヘッダーからの検出
     server = resp_headers.get("server", "")
     if "nginx" in server:
         detected.append("Nginx (Web Server)")
@@ -91,13 +86,9 @@ async def detect_technologies(
     if "next.js" in x_powered_by:
         if "Next.js" not in detected:
             detected.append("Next.js")
-    elif "php" in x_powered_by:
-        detected.append("PHP")
 
-    # 重複排除
     detected = list(set(detected))
 
-    # 返却用の主要ヘッダー情報
     info_headers = {
         "Server": response.headers.get("Server", "Unknown"),
         "X-Powered-By": response.headers.get("X-Powered-By", "Unknown"),

@@ -1,8 +1,10 @@
 import uuid
 import httpx
-from fastapi import APIRouter, HTTPException, BackgroundTasks
-from pydantic import BaseModel, HttpUrl
-from typing import Dict, Optional
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends
+from pydantic import BaseModel
+from typing import Dict
+
+from app.core.deps import get_http_client
 
 router = APIRouter(
     prefix="/disposable-email",
@@ -23,9 +25,17 @@ class SimulateEmailRequest(BaseModel):
     subject: str
     body: str
 
-# メモリ内簡易データベース (実運用では Redis などが望ましい)
-# { email_id: webhook_url }
+# メモリ内簡易データベース
 EMAIL_DB: Dict[str, str] = {}
+
+async def send_webhook_task(client: httpx.AsyncClient, webhook_url: str, payload: dict):
+    """共有HTTPXクライアントを利用した非同期Webhook送信タスク"""
+    try:
+        # 共有クライアントを使用してWebhookを送信（接続プールの活用）
+        response = await client.post(webhook_url, json=payload)
+        print(f"Webhook sent to {webhook_url}. Status: {response.status_code}")
+    except Exception as e:
+        print(f"Failed to send webhook to {webhook_url}: {str(e)}")
 
 @router.post("/create", response_model=CreateEmailResponse)
 async def create_disposable_email(request: CreateEmailRequest):
@@ -33,11 +43,10 @@ async def create_disposable_email(request: CreateEmailRequest):
     一時的な使い捨てメールアドレス（シミュレーション用）を発行し、
     そのアドレスにメールが届いた際に通知するWebhook URLを登録します。
     """
-    # 簡易検証
     if not request.webhook_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="有効なWebhook URL (http/https) を指定してください。")
 
-    email_id = str(uuid.uuid4())[:8]  # 簡易的な8桁ID
+    email_id = str(uuid.uuid4())[:8]
     email_address = f"demo_{email_id}@disposable.example.com"
     
     EMAIL_DB[email_id] = request.webhook_url
@@ -48,24 +57,15 @@ async def create_disposable_email(request: CreateEmailRequest):
         webhook_url=request.webhook_url
     )
 
-async def send_webhook_task(webhook_url: str, payload: dict):
-    """バックグラウンドでWebhookを送信するタスク"""
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            # 登録されたWebhookに対してPOST送信
-            response = await client.post(webhook_url, json=payload)
-            print(f"Webhook sent to {webhook_url}. Status: {response.status_code}")
-    except Exception as e:
-        print(f"Failed to send webhook to {webhook_url}: {str(e)}")
-
 @router.post("/simulate-receive")
 async def simulate_receive_email(
     request: SimulateEmailRequest, 
-    background_tasks: BackgroundTasks
+    background_tasks: BackgroundTasks,
+    client: httpx.AsyncClient = Depends(get_http_client)
 ):
     """
     【デモ・テスト用】作成した使い捨てメールアドレスへのメール受信をシミュレートします。
-    呼び出されると、事前に登録されたWebhook URLへメールデータが非同期でPOST転送されます。
+    (接続プーリングを適用したバックグラウンドWebhook送信を実装)
     """
     if request.email_id not in EMAIL_DB:
         raise HTTPException(status_code=404, detail="指定されたemail_idが見つかりません。")
@@ -78,11 +78,11 @@ async def simulate_receive_email(
         "sender": request.sender,
         "subject": request.subject,
         "body": request.body,
-        "received_at": "2026-06-21T00:00:00Z" # 固定または現在時刻
+        "received_at": "2026-06-21T00:00:00Z"
     }
 
-    # Webhookの送信をバックグラウンドタスクとして追加（レスポンスを即座に返すため）
-    background_tasks.add_task(send_webhook_task, webhook_url, payload)
+    # Webhookタスクに共有HTTPXクライアントを引き渡し
+    background_tasks.add_task(send_webhook_task, client, webhook_url, payload)
 
     return {
         "status": "accepted",

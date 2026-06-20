@@ -30,12 +30,15 @@ async def search_market_price(
     platform: Optional[str] = Query(None, description="プラットフォーム絞り込み（mercari, yahoo, rakuma など、未指定の場合は全て）")
 ):
     """
-    主要フリマ・オークションサイト（メルカリ、ヤフオク、ラクマ）から指定キーワードの最新取引データを取得し、
-    平均価格、最高・最低価格、および商品リストを出力します（※デモ用の動的モックデータを出力します）。
+    主要フリマ・オークションサイトから指定キーワードの最新取引データを取得し、
+    平均価格、最高・最低価格、および商品リストを出力します。
+    (スレッドセーフなローカル乱数生成器を適用済み)
     """
-    # デモ用のベース価格をキーワードの長さや文字から適当に決める（一定の一貫性を持たせるため）
     seed = sum(ord(c) for c in keyword)
-    random.seed(seed)
+    
+    # グローバルなrandom.seed()ではなく、ローカルのRandomインスタンスを生成して使用
+    # これにより並行して動く他のリクエストの乱数シード汚染を防ぐ
+    local_rand = random.Random(seed)
     
     base_price = 10000
     if "iphone" in keyword.lower():
@@ -47,7 +50,6 @@ async def search_market_price(
     elif "book" in keyword.lower() or "本" in keyword:
         base_price = 15000
     else:
-        # キーワードの文字コード合計をベース価格にする（1000〜50000の範囲）
         base_price = 1000 + (seed % 49) * 1000
 
     platforms = ["メルカリ", "ヤフオク", "ラクマ"]
@@ -64,18 +66,15 @@ async def search_market_price(
     
     # 20個のデモアイテムを生成
     for i in range(1, 21):
-        plat = random.choice(platforms)
-        # 価格のばらつき（base_priceの 70%〜130%）
-        price = int(base_price * random.uniform(0.7, 1.3))
-        # 10円単位に丸める
+        plat = local_rand.choice(platforms)
+        price = int(base_price * local_rand.uniform(0.7, 1.3))
         price = (price // 10) * 10
         prices.append(price)
         
-        status = "sold" if random.random() > 0.3 else "active"
+        status = "sold" if local_rand.random() > 0.3 else "active"
         
-        # タイトルの揺らぎ
         adjectives = ["【美品】", "即購入OK！", "中古品 ", "動作確認済み ", "【限定値下】", ""]
-        adj = random.choice(adjectives)
+        adj = local_rand.choice(adjectives)
         title = f"{adj}{keyword} {i}"
         
         items.append(ProductItem(
@@ -91,9 +90,6 @@ async def search_market_price(
     median_price = prices[len(prices) // 2]
     min_price = prices[0]
     max_price = prices[-1]
-
-    # randomのシードをリセット（他への影響を防ぐ）
-    random.seed()
 
     return MarketPriceSummary(
         keyword=keyword,

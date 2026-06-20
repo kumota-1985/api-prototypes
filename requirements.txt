@@ -9,3 +9,7 @@ reportlab
 pydub
 python-multipart
 jinja2
+slowapi
+pytest
+pytest-mock
+pytest-asyncio

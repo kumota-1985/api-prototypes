@@ -1,6 +1,7 @@
+import os
 import tempfile
 from typing import List
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -27,18 +28,32 @@ class CreateInvoiceRequest(BaseModel):
     date: str
     items: List[InvoiceItem]
 
+def cleanup_file(filepath: str):
+    """不要になった一時ファイルを削除するヘルパー"""
+    try:
+        if os.path.exists(filepath):
+            os.remove(filepath)
+    except Exception as e:
+        print(f"一時ファイルの削除に失敗しました {filepath}: {str(e)}")
+
 @router.post("/invoice")
-async def generate_invoice_pdf(request: CreateInvoiceRequest):
+def generate_invoice_pdf(
+    request: CreateInvoiceRequest,
+    background_tasks: BackgroundTasks
+):
     """
-    パラメータ（会社名、宛先、請求項目など）を基に、
-    ReportLabを使用して美しいPDF形式の請求書（Invoice）を動的に生成し、返却します。
+    請求書情報を元に、美しいPDF形式の請求書（Invoice）を動的に生成し返却します。
+    (同期スレッドプールおよびBackgroundTasksによる一時ファイル削除を適用済み)
     """
     # 一時ファイルの作成
     temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
     pdf_path = temp_file.name
+    temp_file.close() # ReportLabで書き込めるようにディスク上のフックを閉じる
+
+    # レスポンス完了後に一時ファイルを確実に削除する
+    background_tasks.add_task(cleanup_file, pdf_path)
 
     try:
-        # ドキュメントの設定
         doc = SimpleDocTemplate(
             pdf_path,
             pagesize=letter,
@@ -50,7 +65,7 @@ async def generate_invoice_pdf(request: CreateInvoiceRequest):
 
         styles = getSampleStyleSheet()
         
-        # カスタムスタイルの定義
+        # カスタムスタイル
         title_style = ParagraphStyle(
             name="TitleStyle",
             parent=styles["Heading1"],
@@ -76,11 +91,11 @@ async def generate_invoice_pdf(request: CreateInvoiceRequest):
 
         story = []
 
-        # 1. ヘッダー（タイトルと請求書情報）
+        # 1. ヘッダー
         story.append(Paragraph("INVOICE", title_style))
         story.append(Spacer(1, 10))
 
-        # 2. メタ情報テーブル（送信元、宛先、日付など）
+        # 2. メタ情報テーブル
         meta_data = [
             [
                 Paragraph(f"<b>From:</b><br/>{request.company_name}", normal_style),
@@ -96,13 +111,13 @@ async def generate_invoice_pdf(request: CreateInvoiceRequest):
         meta_table.setStyle(TableStyle([
             ("ALIGN", (0, 0), (-1, -1), "LEFT"),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("SPAN", (0, 1), (1, 1)), # Toの部分をスパン
+            ("SPAN", (0, 1), (1, 1)),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
         ]))
         story.append(meta_table)
         story.append(Spacer(1, 20))
 
-        # 3. 請求明細テーブル
+        # 3. 請求明細
         table_data = [
             [
                 Paragraph("<b>Description</b>", bold_style),
@@ -123,31 +138,27 @@ async def generate_invoice_pdf(request: CreateInvoiceRequest):
                 Paragraph(f"${total_item:,.2f}", normal_style)
             ])
 
-        # 合計金額行
-        tax = subtotal * 0.10  # 簡易的な消費税10%
+        tax = subtotal * 0.10
         grand_total = subtotal + tax
 
         table_data.append(["", "", Paragraph("<b>Subtotal</b>", normal_style), Paragraph(f"${subtotal:,.2f}", normal_style)])
         table_data.append(["", "", Paragraph("<b>Tax (10%)</b>", normal_style), Paragraph(f"${tax:,.2f}", normal_style)])
         table_data.append(["", "", Paragraph("<b>Grand Total</b>", bold_style), Paragraph(f"${grand_total:,.2f}", bold_style)])
 
-        # 明細テーブルのスタイル設定
         items_table = Table(table_data, colWidths=[300, 50, 90, 100])
         items_table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EDF2F7")),
             ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-            ("ALIGN", (1, 0), (-1, -1), "RIGHT"),  # 数量・価格・合計は右寄せ
+            ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
             ("TOPPADDING", (0, 0), (-1, -1), 8),
-            ("GRID", (0, 0), (-1, -4), 0.5, colors.HexColor("#CBD5E0")),  # 明細部分のみグリッド
-            ("LINEABOVE", (2, -3), (3, -1), 1, colors.HexColor("#1A365D")), # 合計欄の上に線
+            ("GRID", (0, 0), (-1, -4), 0.5, colors.HexColor("#CBD5E0")),
+            ("LINEABOVE", (2, -3), (3, -1), 1, colors.HexColor("#1A365D")),
         ]))
         
         story.append(items_table)
         story.append(Spacer(1, 30))
-
-        # 4. フッターメモ
         story.append(Paragraph("Thank you for your business!", bold_style))
 
         # PDFビルド

@@ -12,12 +12,11 @@ class SubsidyItem(BaseModel):
     title: str
     organization: str
     target_area: str  # 都道府県名、または "全国"
-    max_amount: str   # 助成額（例: "最大450万円", "2/3補助"）
-    category: str      # カテゴリ（例: IT導入, 創業支援, 省エネ）
-    application_period: str  # 申請期間
+    max_amount: str   # 助成額
+    category: str      # カテゴリ
+    application_period: str
     url: str
 
-# 模擬データ（日本の主要な補助金・助成金）
 SAMPLE_SUBSIDIES = [
     SubsidyItem(
         id="sub_001",
@@ -74,37 +73,25 @@ SAMPLE_SUBSIDIES = [
         title="福岡市 スタートアップ立地促進補助金（オフィス賃料補助）",
         organization="福岡市 経済観光文化局",
         target_area="福岡県",
-        max_amount="月額賃料の1/2（最大15万円/月、最長3年間）",
+        max_amount="月額賃料 of 1/2",
         category="創業・スタートアップ",
         application_period="2026年4月1日 〜 2027年3月31日",
         url="https://example.fukuoka.jp/startup-rent"
-    ),
-    SubsidyItem(
-        id="sub_007",
-        title="東京都 中小企業等省エネルギー設備導入促進事業",
-        organization="東京都地球温暖化防止活動推進センター",
-        target_area="東京都",
-        max_amount="最大1500万円 (助成率1/2〜2/3)",
-        category="省エネ・環境対策",
-        application_period="2026年5月15日 〜 2027年2月28日",
-        url="https://example.tokyo.jp/saving-energy"
     )
 ]
 
 @router.get("/list", response_model=List[SubsidyItem])
 async def list_subsidies(
     area: Optional[str] = Query(None, description="対象地域（例: 東京都, 全国）"),
-    category: Optional[str] = Query(None, description="カテゴリ（例: 創業, IT, 省エネ）"),
+    category: Optional[str] = Query(None, description="カテゴリ（例: 創業, IT）"),
     keyword: Optional[str] = Query(None, description="キーワード検索")
 ):
     """
     日本全国の自治体や官公庁が発表する補助金・助成金のリストを返却します。
-    地域、カテゴリ、任意のキーワードによるフィルタリングが可能です。
     """
     filtered = SAMPLE_SUBSIDIES.copy()
 
     if area:
-        # "東京都" や "全国" などの前方/部分一致
         filtered = [item for item in filtered if area.lower() in item.target_area.lower() or item.target_area == "全国"]
 
     if category:
